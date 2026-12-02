@@ -1101,8 +1101,6 @@ voice_assistant:
 api:
   # The pet keeps working without HA, so never reboot just because no client is connected (default 15 min).
   reboot_timeout: 0s
-  encryption:
-    key: !secret api_encryption_key
   on_client_connected:
     - lambda: |-
         id(ha_connected) = true;
@@ -1271,9 +1269,12 @@ time:
   - platform: homeassistant
     id: ha_time
 
+# No credentials here, so the same file builds the web-flashable firmware. Wi-Fi comes from improv
+# (nabu-amoled.factory.yaml) or from your own file, see "Flash the firmware" in the README.
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ap:
+
+captive_portal:
 
 globals:
   - id: muted_by_flat  # kept across restarts like the mute itself, so picking it up still unmutes

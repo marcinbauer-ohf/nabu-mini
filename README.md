@@ -52,14 +52,22 @@ A small Home Assistant voice satellite on the **Waveshare ESP32-S3-Touch-AMOLED-
 
 | File | What it is |
 |------|------------|
-| `nabu-amoled.yaml` | ESPHome config: board hardware, wake word, voice assistant, and the face lambda and API services copied from `voice-pe-casita-face/home-assistant-voice.yaml` (except: face frames draw with `it.draw_dot`) |
+| `nabu-amoled.yaml` | The base ESPHome config, with no credentials: board hardware, wake word, voice assistant, and the face lambda and API services copied from `voice-pe-casita-face/home-assistant-voice.yaml` (except: face frames draw with `it.draw_dot`) |
 | `amoled_grid.h` | `MatrixGrid`: a 20×10 dot grid on the same 22 px pitch as voice-pe-casita-face (18 px dots, 4 px gaps), just more of them. Faces draw on all 20×10; the rest of the Voice PE code (text, sprites, progress) still draws 16×8, in the middle |
 | `intent_faces.h` | `intent_face_for(text)`: the command icon to show for the words heard (see Faces, Command icons); `test/intent_faces_test.cpp` checks it |
 | `led_faces.h` | Face bitmaps on the 20×10 grid. Started as `voice-pe-casita-face`'s 16×8 faces moved to x+2, y+1, so there is a border to draw into; don't copy that file over this one |
 | `sprite-editor.html` | Face editor for the 20×10 grid, forked from `voice-pe-casita-face`. Open it in a browser; **Copy led_faces.h Code** gives the arrays to paste, **Import led_faces.h** loads the existing faces |
-| `secrets.yaml` | `wifi_ssid`, `wifi_password`, `api_encryption_key` (git-ignored) |
+| `nabu-amoled.factory.yaml` | What the pre-built firmware adds on top of `nabu-amoled.yaml`: Wi-Fi setup over USB or Bluetooth, adoption in the ESPHome dashboard, and OTA updates from the release. Built by GitHub Actions |
 
 ## Flash the firmware
+
+### From the browser
+
+Open [the build guide](https://marcinbauer-ohf.github.io/nabu-mini/#flash), plug the board in over USB and click the install button (Chrome or Edge). Enter your Wi-Fi details when it asks; the device then shows up in Home Assistant as a discovered ESPHome device. Later releases arrive as an update in Home Assistant.
+
+The firmware is built by GitHub Actions: every merge to `main` updates a draft release with a fresh build, and publishing that release (run the **Release** workflow) puts the firmware on the website.
+
+### From source
 
 Clone this repository:
 
@@ -68,29 +76,21 @@ git clone https://github.com/marcinbauer-ohf/nabu-mini.git
 cd nabu-mini
 ```
 
-Create `secrets.yaml` next to `nabu-amoled.yaml` (it is git-ignored):
-
-```yaml
-wifi_ssid: "YourNetwork"
-wifi_password: "YourPassword"
-api_encryption_key: "<32 bytes base64>"
-```
-
-To generate an API key, run `openssl rand -base64 32`.
+`nabu-amoled.yaml` is the base config and holds no Wi-Fi details or keys. Build `nabu-amoled.factory.yaml`, which uses it as a package and adds Wi-Fi setup over USB or Bluetooth (improv), dashboard adoption and OTA updates. You can also adopt the device in the ESPHome dashboard, which creates the API key for you.
 
 Plug the board in over USB for the first flash and pass the serial port as `--device`:
 
 ```bash
-esphome run nabu-amoled.yaml --device /dev/cu.usbmodem…
+esphome run nabu-amoled.factory.yaml --device /dev/cu.usbmodem…
 ```
 
 After that it updates over Wi-Fi:
 
 ```bash
-esphome run nabu-amoled.yaml --device nabu-amoled.local
+esphome run nabu-amoled.factory.yaml --device nabu-amoled.local
 ```
 
-Logs (and crash backtraces) also come out on the USB cable: `esphome logs nabu-amoled.yaml --device /dev/cu.usbmodem…`. HA shows why it last restarted in **Last Restart Reason**.
+Logs (and crash backtraces) also come out on the USB cable: `esphome logs nabu-amoled.factory.yaml --device /dev/cu.usbmodem…`. HA shows why it last restarted in **Last Restart Reason**.
 
 ## Faces
 
