@@ -416,22 +416,17 @@
   <section class="band" id="flash">
     <div class="wrap narrow">
       <div class="sec-head"><span class="eyebrow">Chapter 5</span><h2>Install the firmware.</h2>
-        <p>ESPHome builds it from <code class="i">nabu-amoled.yaml</code>. After the first flash over USB it updates over Wi-Fi.</p></div>
+        <p>Flash it from the browser over USB. After that it updates over Wi-Fi from Home Assistant.</p></div>
       <ol class="ol">
-        <li><div>Make sure you run <strong>ESPHome 2026.4.0 or newer</strong>.</div></li>
-        <li><div>Get the files:
-          <div class="code"><pre>git clone https://github.com/marcinbauer-ohf/nabu-mini.git
-cd nabu-mini</pre><button class="copy" type="button">Copy</button></div></div></li>
-        <li><div>Create <code class="i">secrets.yaml</code> next to <code class="i">nabu-amoled.yaml</code> (it is git-ignored). Generate the key with <code class="i">openssl rand -base64 32</code>.
-          <div class="code"><pre>wifi_ssid: "YourNetwork"
-wifi_password: "YourPassword"
-api_encryption_key: "&lt;32 bytes base64&gt;"</pre><button class="copy" type="button">Copy</button></div></div></li>
-        <li><div>Plug the board in over USB for the first flash, and pass its serial port:
-          <div class="code"><pre>esphome run nabu-amoled.yaml --device /dev/cu.usbmodem&hellip;</pre><button class="copy" type="button">Copy</button></div></div></li>
-        <li><div>After that it updates over Wi-Fi:
-          <div class="code"><pre>esphome run nabu-amoled.yaml --device nabu-amoled.local</pre><button class="copy" type="button">Copy</button></div></div></li>
+        <li><div>Plug the board in over USB and click install (Chrome or Edge). Pick its serial port when asked.
+          <p><esp-web-install-button manifest="firmware/nabu-amoled.manifest.json"></esp-web-install-button></p></div></li>
+        <li><div>When it asks, enter your Wi-Fi details (over the USB cable or Bluetooth).</div></li>
         <li><div>Home Assistant discovers it. Accept it under <strong>Settings &rsaquo; Devices &amp; services</strong>.</div></li>
       </ol>
+      <p class="small">Prefer to build it yourself? ESPHome 2026.4.0 or newer builds <code class="i">nabu-amoled.factory.yaml</code> from the <a href="https://github.com/marcinbauer-ohf/nabu-mini">repository</a>:</p>
+      <div class="code"><pre>git clone https://github.com/marcinbauer-ohf/nabu-mini.git
+cd nabu-mini
+esphome run nabu-amoled.factory.yaml --device /dev/cu.usbmodem&hellip;</pre><button class="copy" type="button">Copy</button></div>
       <div class="notice"><div><p><strong>It worked if you see the logo.</strong> On power-up the screen draws the little house logo, then settles on the default blue face.</p></div></div>
     </div>
   </section>
@@ -483,7 +478,7 @@ api_encryption_key: "&lt;32 bytes base64&gt;"</pre><button class="copy" type="bu
         <tr><td>A red mic with a slash</td><td>The mic is muted: a short PWR press, or it lay face down with <strong>Mute When Flat</strong> on. Press PWR again.</td></tr>
         <tr><td>The LED stays dark</td><td><strong>LED Follows Face</strong> is off, or the face doesn't light it (default, neutral, sleeping). Data on GPIO17?</td></tr>
         <tr><td>The LED only works on USB</td><td>It's powered from VBUS. Move it to VBAT.</td></tr>
-        <tr><td>It restarted on its own</td><td>Home Assistant shows why in <strong>Last Restart Reason</strong>. Logs come out on the USB cable: <code>esphome logs nabu-amoled.yaml --device /dev/cu.usbmodem&hellip;</code></td></tr>
+        <tr><td>It restarted on its own</td><td>Home Assistant shows why in <strong>Last Restart Reason</strong>. Logs come out on the USB cable: <code>esphome logs nabu-amoled.factory.yaml --device /dev/cu.usbmodem&hellip;</code></td></tr>
       </table></div>
     </div>
   </section>
@@ -495,6 +490,7 @@ api_encryption_key: "&lt;32 bytes base64&gt;"</pre><button class="copy" type="bu
   </div></footer>
 </main>
 
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <script type="importmap">
   { "imports": {
     "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
