@@ -1370,8 +1370,6 @@ voice_assistant:
 api:
   # The pet keeps working without HA, so never reboot just because no client is connected (default 15 min).
   reboot_timeout: 0s
-  encryption:
-    key: !secret api_encryption_key
   on_client_connected:
     - lambda: |-
         id(ha_connected) = true;
@@ -1543,20 +1541,19 @@ time:
   - platform: homeassistant
     id: ha_time
 
+# No credentials here, so the same file builds the web-flashable firmware. Wi-Fi comes from improv
+# (nabu-amoled.factory.yaml) or from your own file, see "Flash the firmware" in the README.
 wifi:
   # Idle it wakes for a beacon every few instead of each one (max modem sleep); the power interval drops it to light
   # power save while voice or a reply runs. Costs HA's commands up to ~300 ms while idle. Back to light (or delete
   # the line) if it drops off HA or HA can't find it.
   power_save_mode: high
-  # Away from both networks it would scan nonstop and reboot every 15 min (the default): the power interval turns
+  # Away from its networks it would scan nonstop and reboot every 15 min (the default): the power interval turns
   # Wi-Fi off after 90 s without one instead, and back on for another look on a touch or every 10 min.
   reboot_timeout: 0s
-  networks:
-    - ssid: !secret wifi_ssid
-      password: !secret wifi_password
-    # The phone's hotspot, away from home; the Fake HA app on the phone stands in for HA (fake-ha/).
-    - ssid: !secret hotspot_ssid
-      password: !secret hotspot_password
+  ap:
+
+captive_portal:
 
 globals:
   - id: muted_by_flat  # kept across restarts like the mute itself, so picking it up still unmutes

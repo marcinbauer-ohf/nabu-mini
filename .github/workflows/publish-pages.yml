@@ -1,0 +1,67 @@
+name: Publish Pages
+
+# The website lives on the gh-pages branch. This copies the latest release's
+# firmware and manifest into its firmware/ folder, which the install button on
+# the page loads (firmware/nabu-amoled.manifest.json). Nothing else on the
+# branch is touched.
+#
+# A release published by the Release workflow with GITHUB_TOKEN does not emit
+# a `release: published` event, so this is triggered off `workflow_run` of
+# Release instead.
+
+on:
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Copy firmware to gh-pages
+    # Skip if the Release run that triggered us failed; manual runs always go.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # download release assets, push to gh-pages
+    steps:
+      - name: Check out gh-pages
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: gh-pages
+
+      - name: Fetch firmware files from the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf firmware
+          mkdir firmware
+          gh release download --pattern '*' --dir firmware
+
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(basename "$(gh release view --json url --jq .url)")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all firmware
+          if git diff --cached --quiet; then
+            echo "Firmware on gh-pages is already up to date"
+            exit 0
+          fi
+          git commit -m "Firmware ${tag}"
+          git push origin HEAD:gh-pages
