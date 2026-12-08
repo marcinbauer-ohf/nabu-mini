@@ -3,11 +3,8 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/build.yml': []
-    '.github/workflows/publish-pages.yml':
+    '.github/workflows/firmware.yml':
         - 'actions/checkout@v7.0.1'
-    '.github/workflows/release-drafter.yml': []
-    '.github/workflows/release.yml': []
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/yaml-lint.yml':

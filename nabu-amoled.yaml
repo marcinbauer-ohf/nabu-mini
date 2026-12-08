@@ -1542,7 +1542,7 @@ time:
     id: ha_time
 
 # No credentials here, so the same file builds the web-flashable firmware. Wi-Fi comes from improv
-# (nabu-amoled.factory.yaml) or from your own file, see "Flash the firmware" in the README.
+# (nabu-amoled.web.yaml) or from your own file, see "Flash the firmware" in the README.
 wifi:
   # Idle it wakes for a beacon every few instead of each one (max modem sleep); the power interval drops it to light
   # power save while voice or a reply runs. Costs HA's commands up to ~300 ms while idle. Back to light (or delete
