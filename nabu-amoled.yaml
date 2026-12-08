@@ -328,7 +328,8 @@ interval:
               wifi->enable();
               lost_ms = millis();
             }
-          } else if (wifi->is_connected()) {
+          } else if (wifi->is_connected() || !wifi->has_sta()) {
+            // No network saved yet (a fresh flash from the website): leave the setup hotspot and improv up.
             lost_ms = 0;
           } else if (lost_ms == 0) {
             lost_ms = millis();
