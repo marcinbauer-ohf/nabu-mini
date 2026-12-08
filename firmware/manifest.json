@@ -1,0 +1,22 @@
+{
+  "name": "Nabu Mini",
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "firmware-esp32s3-2026.12.08.2.bin",
+          "offset": 0
+        }
+      ],
+      "ota": {
+        "path": "firmware-esp32s3-2026.12.08.2.ota.bin",
+        "md5": "8194c5d41fe35e6d737ad3fbbc96b09f",
+        "sha256": "362e68efb0be5853c757c4a75e04742a0f9cd4a1b5b2a4fc5d971446a6421bdd",
+        "release_url": "https://github.com/marcinbauer-ohf/nabu-mini/commit/7e8c669dc008b71a1ca6612856853700de642215"
+      }
+    }
+  ],
+  "version": "2026.12.08.2",
+  "home_assistant_domain": "esphome"
+}

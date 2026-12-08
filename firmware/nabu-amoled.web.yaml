@@ -1,0 +1,16 @@
+# What the web installer's firmware adds on top of nabu-amoled.yaml. ewt-gen builds it
+# (.github/workflows/firmware.yml) and adds OTA updates from the website and dashboard adoption.
+packages:
+  core: !include nabu-amoled.yaml
+
+esphome:
+  project:
+    name: marcinbauer-ohf.nabu-mini
+    version: dev  # ewt-gen replaces this with the build's version
+
+# Wi-Fi setup over Bluetooth LE.
+improv_ble:
+  authorizer: none
+
+# Wi-Fi setup over the USB cable, from the install page.
+improv_serial:
