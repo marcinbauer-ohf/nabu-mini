@@ -1,0 +1,77 @@
+name: Firmware
+
+# Builds the web-install firmware and its install page with ewt-gen (https://github.com/esphome/ewt-gen).
+# On main it also copies the result into firmware/ on the gh-pages branch, where the build guide's install
+# button and the devices' update check load firmware/manifest.json. Nothing else on the branch is touched.
+# On pull requests it only builds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.yaml'
+      - '*.h'
+      - '.github/workflows/firmware.yml'
+  pull_request:
+    paths:
+      - '*.yaml'
+      - '*.h'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: firmware-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build with ewt-gen
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # push firmware/ to gh-pages (not on pull requests)
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7.0.1
+
+      - name: Compute firmware version
+        id: version
+        run: |
+          date="$(git show -s --format=%cs HEAD)"
+          echo "value=${date//-/.}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the firmware and the install page
+        env:
+          FW_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          #### Versions to bump ####
+          pipx install esphome==2026.11.1
+          pipx run --spec ewt-gen==1.6.1 ewt-gen nabu-amoled.web.yaml \
+            --output _site \
+            --title "Nabu Mini" \
+            --publish-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/firmware" \
+            --import-url "github://${GITHUB_REPOSITORY}/nabu-amoled.yaml@main" \
+            --fw-version "${FW_VERSION}"
+
+      - name: Publish to firmware/ on gh-pages
+        if: github.event_name != 'pull_request'
+        env:
+          FW_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          git fetch --depth 1 origin gh-pages
+          git worktree add --detach ../pages FETCH_HEAD
+          rm -rf ../pages/firmware
+          cp -r _site ../pages/firmware
+          cd ../pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all firmware
+          if git diff --cached --quiet; then
+            echo "Firmware on gh-pages is already up to date"
+            exit 0
+          fi
+          git commit -m "Firmware ${FW_VERSION}"
+          git push origin HEAD:gh-pages

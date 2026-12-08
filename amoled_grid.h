@@ -100,6 +100,14 @@ class Recorder : public esphome::display::Display {
     return changed;
   }
   void invalidate() { full_ = true; }  // next flush redraws and sends the whole screen
+  // The frame last flushed, call by call, as its box and colour: f(x0, y0, x1, y1, c). For the LED strip (strip::).
+  template<class F> void each_shape(F f) const {
+    for (const auto &o : prev_) {
+      int r = o.kind == CIRCLE || o.kind == RSQUARE ? o.a : 0, w = o.kind == RECT ? o.a : 1, h = o.kind == RECT ? o.b : 1;
+      f(o.x - r, o.y - r, o.x + r + w - 1, o.y + r + h - 1, o.c);
+    }
+  }
+  esphome::Color background() const { return prev_bg_; }
   int take_sent() { int n = sent_; sent_ = 0; return n; }
   size_t take_peak() { size_t n = peak_; peak_ = 0; return n; }      // most calls in one frame since the last take
   size_t take_dropped() { size_t n = dropped_; dropped_ = 0; return n; }
@@ -157,6 +165,60 @@ class Recorder : public esphome::display::Display {
   size_t peak_ = 0, dropped_ = 0;
 };
 
+// The 3 Extra LEDs along the top edge of the display, right to left as you face it (LED 1 right, LED 3 left). Each
+// shows the brightest thing on screen near it, fainter the further away: a dot on the left lights LED 3, some of
+// LED 2 and none of LED 1. In display coordinates (the panel as mounted, not turned with the face): the LEDs are
+// fixed to the panel, so they stay right whichever way the face is turned.
+namespace strip {
+constexpr int N = 3;
+constexpr float X[N] = {5 / 6.0f, 3 / 6.0f, 1 / 6.0f};  // tuning knob: each LED along the top, 0 = the display's left
+constexpr float REACH = 0.5f;   // tuning knob: an LED fades out this far from its middle (fraction of the width)
+constexpr float BOTTOM = 0.5f;  // tuning knob: how much the bottom edge counts (the top, next to the LEDs: 1)
+constexpr float EASE = 0.4f;    // tuning knob: how far each Screen effect step goes toward the target
+inline esphome::Color target[N];
+inline uint32_t sampled_ms = 0;
+// How much LED i sees a shape spanning x0..x1 from its top y0, on a w x h display. Past the end LEDs counts as at them.
+inline float weight(int i, int x0, int y0, int x1, int w, int h) {
+  float lo = X[N - 1] * w, hi = X[0] * w, cx = X[i] * w;
+  float a = std::clamp((float) x0, lo, hi), b = std::clamp((float) x1, lo, hi);
+  float dx = cx < a ? a - cx : cx > b ? cx - b : 0;
+  float wy = 1 - (1 - BOTTOM) * std::clamp(y0 / (float) h, 0.0f, 1.0f);
+  return std::max(0.0f, 1 - dx / (REACH * w)) * wy;
+}
+inline void clear() { for (auto &t : target) t = esphome::Color(0, 0, 0); }
+inline void add(int x0, int y0, int x1, int y1, esphome::Color c, int w, int h) {
+  for (int i = 0; i < N; i++) {
+    float k = weight(i, x0, y0, x1, w, h);
+    auto &t = target[i];
+    if (k > 0) t = esphome::Color(std::max<int>(t.r, c.r * k), std::max<int>(t.g, c.g * k), std::max<int>(t.b, c.b * k));
+  }
+}
+// From the frame just sent, times k (the panel's brightness, which never reaches the colours; 0 = dark).
+inline void sample(const Recorder &rec, int w, int h, float k, uint32_t now) {
+  clear();
+  if (k > 0) {
+    add(0, 0, w - 1, h - 1, rec.background(), w, h);
+    rec.each_shape([&](int x0, int y0, int x1, int y1, esphome::Color c) { add(x0, y0, x1, y1, c, w, h); });
+    for (auto &t : target) t = esphome::Color(t.r * k, t.g * k, t.b * k);
+  }
+  sampled_ms = now;
+}
+// The Screen effect (Extra LEDs): each LED eases toward its target, its white part on the W channel (RGBW). Nothing
+// sampled for 200 ms (the panel asleep: the display lambda returns early): dark. The eased colour is kept here, not
+// read back from the light: that comes back gamma-uncorrected, rounded up at the low end, and a fade got stuck
+// a step above black (a faint white glow when idle).
+inline esphome::Color shown[N];
+template<class Light> inline void show(Light &it, uint32_t now) {
+  auto ease = [](int a, int b) { int d = (int) ((b - a) * EASE); return a + (d ? d : (b > a) - (b < a)); };
+  for (int i = 0; i < N && i < (int) it.size(); i++) {
+    esphome::Color t = now - sampled_ms < 200 ? target[i] : esphome::Color(0, 0, 0), &cur = shown[i];
+    int w = std::min({t.r, t.g, t.b});
+    cur = esphome::Color(ease(cur.r, t.r - w), ease(cur.g, t.g - w), ease(cur.b, t.b - w), ease(cur.w, w));
+    it[i] = cur;
+  }
+}
+}  // namespace strip
+
 // Control sheet (display mode 13). Laid out in "upright" px: the screen as the face is turned (face_rotation,
 // from the IMU), 448x368 at 0/180 and 368x448 at 90/270. to_panel/to_upright are MatrixGrid::draw_dot's mapping.
 namespace ui {
@@ -172,15 +234,29 @@ inline int cell(int rot) { return portrait(rot) ? 18 : 22; }
 inline int grid_ox(int rot) { return (view_w(rot) - 20 * cell(rot)) / 2; }
 inline int grid_oy(int rot) { return (view_h(rot) - 10 * cell(rot)) / 2; }
 inline int top_row(int rot) { return -(grid_oy(rot) / cell(rot)); }
-// Control drawer (display mode 13), in dot rows from the screen's top row: three bars of BAR_W dots (volume,
-// brightness, battery), a separator (where a dragged slider's value prints), two 3x3 icons on ICON_ROW (Claude
-// mode at ICON_X[0], the actions page at ICON_X[1]) and a handle; SHEET_ROWS rows in all, a tap below them closes
+// Control drawer (display mode 13), in dot rows from the screen's top row: four bars of BAR_W dots (volume,
+// brightness, LED max brightness, battery), a separator (where a dragged slider's value prints), three icons on ICON_ROW (Claude
+// mode at ICON_X[0], the mic mute at ICON_X[1], the actions page at ICON_X[2]) and a handle; SHEET_ROWS rows in all, a tap below them closes
 // it. The actions page keeps its handle on ACTIONS_HANDLE_ROW.
-constexpr int BAR_X = 2, BAR_W = 16, VOL_ROW = 1, BRI_ROW = 4, BAT_ROW = 7, SEP_ROW = 9, ICON_ROW = 11, HANDLE_ROW = 13,
-              SHEET_ROWS = 14, DEMO_ROW = 10, ACTIONS_HANDLE_ROW = 12;  // the bars 3 rows apart: each one's touch band is its row ± 1
-constexpr int ICON_X[2] = {4, 12};  // the icons' left columns (Clawd is 5 wide, the dots 3)
-inline int row_at(int rot, int uy) { return (int) floorf((uy - grid_oy(rot)) / (float) cell(rot)) - top_row(rot); }
-inline int sheet_h(int rot) { return grid_oy(rot) + (top_row(rot) + SHEET_ROWS) * cell(rot); }
+constexpr int BAR_X = 2, BAR_W = 16, VOL_ROW = 1, BRI_ROW = 4, LED_ROW = 7, BAT_ROW = 10, SEP_ROW = 12, ICON_ROW = 14,
+              HANDLE_ROW = 16, SHEET_ROWS = 17, ACTIONS_HANDLE_ROW = 12;  // the bars 3 rows apart: each one's touch band is its row ± 1
+constexpr int ICON_X[3] = {3, 9, 14};  // the icons' left columns (Clawd is 5 wide, the mic and the dots 3)
+// Taller than the screen (landscape), the drawer scrolls by whole dot rows: sheet_scroll rows up, at most max_scroll.
+// A touch on it is undecided (sheet_drag 0) until it moves DECIDE_PX: then across drags the bar it started on (1),
+// up / down scrolls (2). sheet_scroll_from: the scroll when the finger came down.
+inline int sheet_scroll = 0, sheet_scroll_from = 0, sheet_drag = 0;
+constexpr int DECIDE_PX = 12;  // tuning knob
+inline int max_scroll(int rot) {
+  return std::max(0, SHEET_ROWS - (view_h(rot) - grid_oy(rot) - top_row(rot) * cell(rot)) / cell(rot));
+}
+inline int sheet_top(int rot) { return top_row(rot) - sheet_scroll; }  // the grid row the drawer's row 0 is drawn on
+inline int row_at(int rot, int uy) { return (int) floorf((uy - grid_oy(rot)) / (float) cell(rot)) - sheet_top(rot); }
+inline int sheet_h(int rot) { return grid_oy(rot) + (sheet_top(rot) + SHEET_ROWS) * cell(rot); }
+// The finger has moved (dx, dy) upright px since it came down on the drawer.
+inline void sheet_move(int rot, int dx, int dy) {
+  if (!sheet_drag && std::max(abs(dx), abs(dy)) >= DECIDE_PX) sheet_drag = abs(dy) > abs(dx) ? 2 : 1;
+  if (sheet_drag == 2) sheet_scroll = std::clamp(sheet_scroll_from - (int) lroundf(dy / (float) cell(rot)), 0, max_scroll(rot));
+}
 inline void to_panel(int rot, int ux, int uy, int &px, int &py) {
   px = ux, py = uy;
   if (rot == 90)  { px = uy;               py = PANEL_H - 1 - ux; }
@@ -193,20 +269,21 @@ inline void to_upright(int rot, int px, int py, int &ux, int &uy) {
   if (rot == 180) { ux = PANEL_W - 1 - px; uy = PANEL_H - 1 - py; }
   if (rot == 270) { ux = py;               uy = PANEL_W - 1 - px; }
 }
-// Which item a touch starting at upright y belongs to: 0 none, 1 volume, 2 brightness, 3 battery (the bar's row
-// and one either side). Page 2 (actions) uses the same rows: 1 restart, 2 power off, 3 offline.
+// Which item a touch starting at upright y belongs to: 0 none, 1 volume, 2 brightness, 3 LED max brightness,
+// 4 battery (the bar's row and one either side). Page 2 (actions) uses the first three rows: 1 restart, 2 power
+// off, 3 demo.
 inline int slider_at(int rot, int uy) {
-  int r = row_at(rot, uy);
-  if (abs(r - VOL_ROW) <= 1) return 1;
-  if (abs(r - BRI_ROW) <= 1) return 2;
-  if (abs(r - BAT_ROW) <= 1) return 3;
+  const int rows[4] = {VOL_ROW, BRI_ROW, LED_ROW, BAT_ROW};
+  for (int i = 0, r = row_at(rot, uy); i < 4; i++)
+    if (abs(r - rows[i]) <= 1) return i + 1;
   return 0;
 }
-// Which icon a tap at upright (ux, uy) hit: 0 none, 1 Claude mode, 2 the actions page (the icon's rows and one
-// either side; the left / right half of the row).
+// Which icon a tap at upright (ux, uy) hit: 0 none, 1 Claude mode, 2 the actions page, 3 the mic mute (the icon's
+// rows and one either side; the row in thirds, split halfway between the icons).
 inline int icon_at(int rot, int ux, int uy) {
   if (abs(row_at(rot, uy) - ICON_ROW) > 2) return 0;
-  return ux < view_w(rot) / 2 ? 1 : 2;
+  int col = (ux - grid_ox(rot)) / cell(rot);
+  return col < 8 ? 1 : col < 13 ? 3 : 2;
 }
 inline float slider_value(int rot, int ux) {
   float x0 = grid_ox(rot) + BAR_X * cell(rot);
@@ -373,6 +450,27 @@ inline void draw_drifting_time(MatrixGrid &g, int rot, int a, int b, esphome::Co
   });
 }
 
+// The battery's colour for its level: green over 50 %, yellow over 20 %, else red.
+inline esphome::Color battery_color(float pct) {
+  return pct > 50 ? esphome::Color(0x4c, 0xd9, 0x64) : pct > 20 ? esphome::Color(0xff, 0xc2, 0x4a)
+                                                                : esphome::Color(0xff, 0x45, 0x3a);
+}
+
+// The charging face (USB power plugged in): the battery as it is, in its level's colour, 8 columns of 12.5 %
+// filled to the level. From there the charge runs on to the end, one column per step, a white column in front
+// and dim ones behind, then starts again from the level. f(x, y, colour) per dot.
+template<typename F> inline void charging_dots(float pct, int step, F f) {
+  const esphome::Color col = battery_color(pct), dim(col.r * 0.4f, col.g * 0.4f, col.b * 0.4f);
+  for (int x = 4; x <= 13; x++) f(x, 2, col), f(x, 7, col);
+  for (int y = 3; y <= 6; y++) f(4, y, col), f(13, y, col);
+  f(14, 4, col), f(14, 5, col);  // the nub
+  int lit = std::clamp((int) ceilf(pct / 12.5f), 1, 8), run = step % (8 - lit + 1);
+  for (int x = 0; x < lit + run; x++) {
+    esphome::Color c = x < lit ? col : x == lit + run - 1 ? esphome::Color(255, 255, 255) : dim;
+    for (int y = 3; y <= 6; y++) f(5 + x, y, c);
+  }
+}
+
 // Battery peek, for a few seconds after the screen wakes: a 5x3 dot battery (each column 20 %) in the rows above
 // the face, top-right, with a nub dot. The columns light up one by one to the level, then it fades. Charging: the
 // next column pulses. Under 15 % on battery: the lit column blinks red. t = ms since wake.
@@ -383,9 +481,7 @@ inline void draw_battery(MatrixGrid &g, uint32_t t, float pct, bool charging) {
   auto fade = [&](esphome::Color c, float k = 1.0f) {
     return esphome::Color(c.r * a * k, c.g * a * k, c.b * a * k);
   };
-  const esphome::Color col = charging || pct > 50 ? esphome::Color(0x4c, 0xd9, 0x64)
-                           : pct > 20             ? esphome::Color(0xff, 0xc2, 0x4a)
-                                                  : esphome::Color(0xff, 0x45, 0x3a);
+  const esphome::Color col = battery_color(charging ? 100 : pct);
   const esphome::Color off(0x2c, 0x30, 0x3a);
   const int X = 13, Y = -3;  // columns 13-17 plus the nub at 18: clear of the ~56 px screen corner
   int lit = std::clamp((int) ceilf(pct / 20.0f), 1, 5);
@@ -462,28 +558,37 @@ inline void draw_tip(Recorder &rec, int rot, esphome::font::Font *f, const char 
   v.print(ui::view_w(rot) / 2, ui::view_h(rot) - 22, f, esphome::Color::WHITE, esphome::display::TextAlign::CENTER, text);
 }
 
-// Offline badge: one red dot at the top centre of the screen (the status spot, as the face is turned; the top-left
-// corner is kept free for a back control), pulsing slowly like the muted mic, while there is no HA (no Wi-Fi, or
-// Wi-Fi but no HA: one badge for both). Drawn after the handles, so it sits on the gallery's.
-inline void draw_offline(Recorder &rec, int rot, uint32_t t) {
+// Offline badge: one red dot top-left on the screen (the status spot, as the face is turned), pulsing slowly like
+// the muted mic, while there is no HA (no Wi-Fi, or Wi-Fi but no HA: one badge for both). Top-left, not top centre,
+// so it stays off the handles (the face's, the gallery's, a toy's back handle) and the sheet's bars (from BAR_X on
+// the row below). STATUS_COL: tuning knob, column 2 keeps the dot inside the panel's rounded corner (~56 px).
+constexpr int STATUS_COL = 2;
+inline void draw_status_dot(Recorder &rec, int rot, esphome::Color c) {
   static ui::View v(rec);
   v.set_rotation(rot);
-  float k = 0.45f + 0.55f * (0.5f + 0.5f * sinf(t * 0.003f));
   const int cell = ui::cell(rot), R = cell * MatrixGrid::DOT_R / MatrixGrid::CELL;
-  v.circle(ui::view_w(rot) / 2, ui::grid_oy(rot) + ui::top_row(rot) * cell + cell / 2, R,
-           esphome::Color(0xff * k, 0x45 * k, 0x3a * k));
+  v.circle(ui::grid_ox(rot) + STATUS_COL * cell + cell / 2, ui::grid_oy(rot) + ui::top_row(rot) * cell + cell / 2, R, c);
 }
+inline void draw_offline(Recorder &rec, int rot, uint32_t t) {
+  float k = 0.45f + 0.55f * (0.5f + 0.5f * sinf(t * 0.003f));
+  draw_status_dot(rec, rot, esphome::Color(0xff * k, 0x45 * k, 0x3a * k));
+}
+// The Fake HA app has the voice: a steady blue dot in the same spot (the display lambda checks the voice client).
+inline void draw_app_voice(Recorder &rec, int rot) { draw_status_dot(rec, rot, esphome::Color(0x4f, 0xa3, 0xff)); }
 
 // Control drawer (display mode 13) in dots, from the screen's top row (ui::top_row): volume (blue) as a sound
 // wave the height of a dot over ui::BAR_W dot cells, each cell one half-wave (down, then up, ...), lit to the
-// level on a dim track; brightness (yellow) as a bar of dots on the same kind of track; battery (green/yellow/red, pulsing past the fill while charging)
+// level on a dim track; brightness (yellow) and the LEDs' max brightness (violet, LED_COLOR) as bars of dots on the same kind of track; battery (green/yellow/red, pulsing past the fill while charging)
 // as a solid bar over the same row; a separator line (left out while `readout`, the value printed there), the
-// Claude mode icon (a little orange Clawd, dim while off) and the actions page's (three grey dots), and the handle
-// line (swipe up to close). Layout rows in ui::.
-inline void draw_drawer(MatrixGrid &g, Recorder &rec, int rot, float vol, float bri, float bat, bool charging,
-                        bool claude, bool readout, uint32_t t) {
+// Claude mode icon (a little orange Clawd, dim while off), the mic mute's (a mic, red while muted, dim while not)
+// and the actions page's (three grey dots), and the handle
+// line (swipe up to close). Layout rows in ui::, scrolled by ui::sheet_scroll.
+const esphome::Color LED_COLOR(0xbf, 0x7f, 0xff);
+inline void draw_drawer(MatrixGrid &g, Recorder &rec, int rot, float vol, float bri, float led, float bat, bool charging,
+                        bool claude, bool muted, bool readout, uint32_t t) {
   const esphome::Color track(0x2c, 0x30, 0x3a);
-  int top = ui::top_row(rot);
+  ui::sheet_scroll = std::min(ui::sheet_scroll, ui::max_scroll(rot));  // turned to portrait: it may fit now
+  int top = ui::sheet_top(rot);
   auto bar = [&](int row, float val, esphome::Color c, int pulse_at = -1) {
     int lit = std::clamp((int) roundf(val * ui::BAR_W), 0, ui::BAR_W);
     float p = 0.2f + 0.6f * (0.5f + 0.5f * sinf(t * 0.006f));
@@ -506,12 +611,11 @@ inline void draw_drawer(MatrixGrid &g, Recorder &rec, int rot, float vol, float 
     }
   }
   bar(ui::BRI_ROW, bri, esphome::Color(0xff, 0xc2, 0x4a));
+  bar(ui::LED_ROW, led, LED_COLOR);
   // Battery: a solid rounded bar over the dot row (not dots), filled to the level; while charging the next
   // dot's width past the fill pulses.
   if (!std::isnan(bat)) {
-    const esphome::Color col = charging || bat > 50 ? esphome::Color(0x4c, 0xd9, 0x64)
-                             : bat > 20             ? esphome::Color(0xff, 0xc2, 0x4a)
-                                                    : esphome::Color(0xff, 0x45, 0x3a);
+    const esphome::Color col = battery_color(charging ? 100 : bat);
     static ui::View v(rec);
     v.set_rotation(rot);
     const int cell = ui::cell(rot), R = cell * MatrixGrid::DOT_R / MatrixGrid::CELL;
@@ -539,22 +643,26 @@ inline void draw_drawer(MatrixGrid &g, Recorder &rec, int rot, float vol, float 
       v.rect(ui::grid_ox(rot) + ui::BAR_X * cell, ui::grid_oy(rot) + (top + ui::SEP_ROW) * cell + cell / 2, ui::BAR_W * cell, 2,
              esphome::Color(0x12, 0x14, 0x1a));
     // A little Clawd (5x3: head, two eyes, two legs) and three dots.
-    static const uint8_t CLAWD[3] = {0b01110, 0b10101, 0b01010}, DOTS[3] = {0b000, 0b111, 0b000};
+    // The mic: its head on a stem.
+    static const uint8_t CLAWD[3] = {0b01110, 0b10101, 0b01010}, MIC[3] = {0b111, 0b111, 0b010}, DOTS[3] = {0b000, 0b111, 0b000};
     const esphome::Color orange = claude ? esphome::Color(0xff, 0x5c, 0x2b) : track, grey(0x80, 0x86, 0x92);
+    const esphome::Color mic = muted ? esphome::Color(0xff, 0x45, 0x3a) : track;
     for (int y = 0; y < 3; y++) {
       for (int x = 0; x < 5; x++)
         if (CLAWD[y] >> (4 - x) & 1) g.dot_at(ui::ICON_X[0] + x, top + ui::ICON_ROW - 1 + y, orange);
-      for (int x = 0; x < 3; x++)
-        if (DOTS[y] >> (2 - x) & 1) g.dot_at(ui::ICON_X[1] + x, top + ui::ICON_ROW - 1 + y, grey);
+      for (int x = 0; x < 3; x++) {
+        if (MIC[y] >> (2 - x) & 1) g.dot_at(ui::ICON_X[1] + x, top + ui::ICON_ROW - 1 + y, mic);
+        if (DOTS[y] >> (2 - x) & 1) g.dot_at(ui::ICON_X[2] + x, top + ui::ICON_ROW - 1 + y, grey);
+      }
     }
   }
   draw_handle(rec, rot, top + ui::HANDLE_ROW);
 }
 
 // Drawer page 2 (a tap on the actions icon): three rows on the slider rows. Restart (orange) and Power off (red) on a
-// long press, Offline (act as if HA were away; blue label, the dot at the bar's end lit while on) on a tap, and
-// Demo (the face show for places without HA; green, same dot) on DEMO_ROW.
-inline void draw_actions(Recorder &rec, MatrixGrid &g, esphome::font::Font *f, int rot, bool offline, bool demo) {
+// long press, Demo (the face show for places without HA; green label, the dot at the bar's end lit while on) on a
+// tap. Offline Mode is only in HA and the app: wherever it's useful one of them is at hand.
+inline void draw_actions(Recorder &rec, MatrixGrid &g, esphome::font::Font *f, int rot, bool demo) {
   static ui::View v(rec);
   v.set_rotation(rot);
   int top = ui::top_row(rot), cell = ui::cell(rot);
@@ -564,11 +672,8 @@ inline void draw_actions(Recorder &rec, MatrixGrid &g, esphome::font::Font *f, i
   };
   label(ui::VOL_ROW, "Restart", esphome::Color(0xff, 0x9f, 0x3a));
   label(ui::BRI_ROW, "Power off", esphome::Color(0xff, 0x45, 0x3a));
-  label(ui::BAT_ROW, "Offline", esphome::Color(0x4f, 0xa3, 0xff));
-  g.dot_at(ui::BAR_X + ui::BAR_W - 1, top + ui::BAT_ROW,
-           offline ? esphome::Color(0x4f, 0xa3, 0xff) : esphome::Color(0x2c, 0x30, 0x3a));
-  label(ui::DEMO_ROW, "Demo", esphome::Color(0x3a, 0xd6, 0x7a));
-  g.dot_at(ui::BAR_X + ui::BAR_W - 1, top + ui::DEMO_ROW,
+  label(ui::LED_ROW, "Demo", esphome::Color(0x3a, 0xd6, 0x7a));  // the third bar's row: ui::slider_at's 3
+  g.dot_at(ui::BAR_X + ui::BAR_W - 1, top + ui::LED_ROW,
            demo ? esphome::Color(0x3a, 0xd6, 0x7a) : esphome::Color(0x2c, 0x30, 0x3a));
   draw_handle(rec, rot, top + ui::ACTIONS_HANDLE_ROW);
 }
@@ -691,14 +796,13 @@ inline esphome::Color color(int px, int py) {
 namespace toys {
 using esphome::Color;
 // Toys first, then the apps. The gallery covers the first N_SHOWN; IMU (the impact test, imu_snap.h, drawn by the
-// display lambda) is hidden: toys::active = toys::IMU opens it.
-enum { WATER, SAND, MARBLE, DICE, LIFE, FLASHLIGHT, POMODORO, TIMER, REMOTE, MEDIA, DIAL, SNAKE, EIGHTBALL, LEVEL, SOUND, PAINT, BUDDY,
-       STOPWATCH, METRONOME, FIRE, BRICKS, REPEAT, BLOCKS, IMU, N_TOYS };
+// display lambda) and Dial are hidden: toys::active = toys::IMU / toys::DIAL opens them.
+enum { WATER, SAND, MARBLE, DICE, LIFE, FLASHLIGHT, POMODORO, TIMER, SNAKE, EIGHTBALL, LEVEL, SOUND, BUDDY,
+       STOPWATCH, METRONOME, FIRE, BRICKS, REPEAT, BLOCKS, IMU, DIAL, N_TOYS };
 constexpr int N_SHOWN = IMU;
 inline const char *const NAMES[N_TOYS] = {"Water", "Sand", "Marble", "Dice", "Life", "Flashlight", "Pomodoro", "Timer",
-                                          "Remote", "Media", "Dial", "Snake",
-                                          "8 ball", "Level", "Sound", "Paint", "Buddy", "Stopwatch",
-                                          "Metronome", "Fire", "Bricks", "Repeat", "Blocks", "IMU"};
+                                          "Snake", "8 ball", "Level", "Sound", "Buddy", "Stopwatch", "Metronome",
+                                          "Fire", "Bricks", "Repeat", "Blocks", "IMU", "Dial"};
 inline int active = -1;  // -1: the gallery (draw_gallery), a tap on a tile opens that toy
 inline const char *name() { return active < 0 ? "Gallery" : NAMES[active]; }
 inline bool shake = false, tap = false;  // set by the IMU / touch, consumed by step()
@@ -712,6 +816,12 @@ inline float sound = 0;
 // What an app hands back: event ("app:action", fired in HA as esphome.nabu_mini_app; "...:done" also rings the
 // timer bell) and caption (a line of text at the bottom of the screen, set by step() every frame).
 inline std::string event, caption;
+// A sound for the speaker: tone (Hz) for tone_ms, a sine fading out, played by the yaml (the interval under "Toy
+// sounds"), which clears it. 0: none. A newer one replaces one not played yet. sounds() says which apps make them:
+// the yaml frees the speaker for those while they are open (the wake word stops meanwhile).
+inline int tone = 0, tone_ms = 0;
+inline void beep(int hz, int ms) { tone = hz, tone_ms = ms; }
+inline bool sounds();
 inline uint32_t shown_ms = 0;            // millis() of the last switch: the name shows for a moment
 constexpr int C = MatrixGrid::CELL, COLS = MatrixGrid::DW;
 constexpr int X0 = (ui::PANEL_W - COLS * C) / 2 % C + C / 2;              // the lattice as fill_screen_dots lays it
@@ -992,7 +1102,12 @@ inline Color color(int x, int y) {
 // down it; the display lambda turns the LED itself on full white while this is open (led_refresh).
 namespace flashlight {
 inline float t = 0;
-inline float level = 1, drag_from = 1;  // brightness 0.1..1 (beam and LED); a drag up/down on the beam sets it
+// Brightness 0.1..OVERDRIVE (beam and LED); a drag up/down on the beam sets it. Past 1 the LED is at full and the
+// Extra LEDs along the top join in (overdrive), full at OVERDRIVE.
+constexpr float OVERDRIVE = 2;  // tuning knob: how far past full a drag goes (DRAG_PX per 1)
+inline float level = 1, drag_from = 1;
+inline float led_level() { return std::min(level, 1.0f); }
+inline float boost() { return std::clamp((level - 1) / (OVERDRIVE - 1), 0.0f, 1.0f); }
 // Colours (beam and LED): a swipe left/right steps through them.
 inline const Color COLORS[] = {Color(255, 240, 200), Color(255, 255, 255), Color(255, 40, 20), Color(255, 140, 0),
                                Color(40, 220, 90), Color(60, 140, 255), Color(190, 80, 255)};
@@ -1000,7 +1115,7 @@ constexpr int N_COLORS = sizeof(COLORS) / sizeof(COLORS[0]);
 inline int hue = 0;
 inline void next_color(int step) { hue = ((hue + step) % N_COLORS + N_COLORS) % N_COLORS; }
 constexpr float DRAG_PX = 200;          // tuning knob: px of drag for the full range
-inline void drag(int dy_up) { level = std::clamp(drag_from + dy_up / DRAG_PX, 0.1f, 1.0f); }
+inline void drag(int dy_up) { level = std::clamp(drag_from + dy_up / DRAG_PX, 0.1f, OVERDRIVE); }
 inline void step(float dt) { t += dt; }
 inline Color color(int c, int r) {
   r = ROWS - 1 - r;  // 0 at the bottom row, next to the LED
@@ -1008,8 +1123,17 @@ inline Color color(int c, int r) {
   float k = std::clamp(1.3f - fabsf(x) / half, 0.0f, 1.0f);  // the middle saturates
   if (k <= 0) return Color(0, 0, 0);  // only the beam, no glass dots round it
   float flow = 0.75f + 0.25f * sinf(t * 6 - r * 0.8f);  // waves travelling down to the LED
-  float v = k * (1 - r / (ROWS + 4.0f)) * flow * level;
-  return scale(COLORS[hue], v);
+  float v = k * (1 - r / (ROWS + 4.0f)) * flow * led_level();
+  // Overdrive: three more beams pour down from the Extra LEDs on the top edge, flickering hotter.
+  if (float b = boost(); b > 0) {
+    int d = ROWS - 1 - r;  // rows down from the top
+    for (float lx : strip::X) {
+      float kx = std::clamp(1.2f - fabsf(c - lx * (COLS - 1)) / (0.8f + d * 0.3f), 0.0f, 1.0f);
+      float surge = 0.8f + 0.2f * sinf(t * 9 - d * 1.1f + lx * 5);
+      v = std::max(v, kx * (1 - d / (ROWS * 0.75f)) * surge * b);
+    }
+  }
+  return scale(COLORS[hue], std::min(v, 1.0f));
 }
 }  // namespace flashlight
 
@@ -1084,47 +1208,6 @@ inline void step(float dt) {
 }
 inline void draw(MatrixGrid &g) { c.draw(g, Color(255, 136, 0)); }
 }  // namespace timer
-
-// Remote: six big buttons, 3 x 2. A tap fires "remote:1".."remote:6" for an HA automation to act on.
-namespace remote {
-inline const Color COLORS[6] = {Color(255, 194, 74), Color(79, 163, 255), Color(76, 217, 100),
-                                Color(255, 92, 43),  Color(190, 80, 255), Color(255, 69, 58)};
-inline int pressed = -1;
-inline float flash = 0;
-inline int tile(int c, int r) {  // columns 0-5, 7-12, 14-19; rows 0-6, 9-15
-  if (c % 7 == 6 || r == 7 || r == 8) return -1;
-  return (r > 8) * 3 + c / 7;
-}
-inline void step(float dt) {
-  flash = std::max(0.0f, flash - dt);
-  int t = tap && touching() ? tile(cell_x(water::touch_x), cell_y(water::touch_y)) : -1;
-  if (t >= 0) { pressed = t; flash = 0.4f; event = "remote:" + std::to_string(t + 1); }
-}
-inline Color color(int c, int r) {
-  int t = tile(c, r);
-  return t < 0 ? Color(0, 0, 0) : scale(COLORS[t], t == pressed && flash > 0 ? 1 : 0.4f);
-}
-}  // namespace remote
-
-// Media: bars dancing while it plays, the title as the caption (HA: "media", "media_state"). Tap fires
-// "media:toggle", a swipe left "media:next", right "media:prev".
-namespace media {
-inline std::string title;
-inline bool playing = false;
-inline float t = 0;
-inline void step(float dt) {
-  t += dt;
-  if (tap) { playing = !playing; event = "media:toggle"; }  // HA's media_state corrects it
-  if (swipe) event = swipe > 0 ? "media:next" : "media:prev";
-  caption = title;
-}
-inline void draw(MatrixGrid &g) {
-  for (int x = 2; x < 18; x++) {
-    int h = playing ? 1 + (int) (5.9f * (0.5f + 0.5f * sinf(t * (3 + x % 5) + x * 1.7f))) : 1;
-    for (int y = 0; y < h; y++) g.dot_at(x, 7 - y, y < 3 ? Color(0, 200, 60) : y < 5 ? Color(220, 180, 0) : Color(220, 40, 0));
-  }
-}
-}  // namespace media
 
 // Dial: drag up / down to set a level (the whole screen fills from the bottom); lifting the finger fires
 // "dial:<0-100>". HA can set where it starts ("dial").
@@ -1205,17 +1288,35 @@ inline Color color(int c, int r) {
 }
 }  // namespace eightball
 
-// Level: lay it flat. The bubble runs to the high side; green within 1 degree of level.
+// Level: lay it flat and the bubble runs to the high side, green within 1 degree of level. Stand it on an edge to
+// measure an angle: a horizon instead, the lower part filled like water that stays level as it tilts, the caption
+// the degrees off the nearest side (0/90/180/270), green within 1 degree. Which view: the gravity in the screen's
+// plane, with a gap between the two so it doesn't flicker about halfway.
 namespace level {
-constexpr float DOTS_PER_G = 60;  // tuning knob: a dot is about a degree
+constexpr float DOTS_PER_G = 60;                 // tuning knob: a dot is about a degree
+constexpr float EDGE_IN = 0.75f, EDGE_OUT = 0.6f;  // tuning knobs: g in the plane to switch to / back from the horizon
+inline bool edge = false;                        // standing on an edge: the horizon
 inline float deg() { return asinf(std::min(1.0f, sqrtf(water::gx * water::gx + water::gy * water::gy))) * 57.2958f; }
+inline float tilt() {  // the horizon's degrees off the nearest side, signed
+  float a = atan2f(water::gx, water::gy) * 57.2958f;
+  return a - 90 * roundf(a / 90);
+}
 inline void step(float) {
+  float g = sqrtf(water::gx * water::gx + water::gy * water::gy);
+  if (g > EDGE_IN) edge = true;
+  if (g < EDGE_OUT) edge = false;
   char buf[16];
-  snprintf(buf, sizeof buf, "%.1f deg", deg());
+  snprintf(buf, sizeof buf, "%.1f deg", edge ? fabsf(tilt()) : deg());
   caption = buf;
 }
 inline Color color(int c, int r) {
   float cx = (COLS - 1) / 2.0f, cy = (ROWS - 1) / 2.0f;
+  if (edge) {  // how far the dot is below the horizon through the middle, along gravity
+    float g = std::max(1e-3f, sqrtf(water::gx * water::gx + water::gy * water::gy));
+    float d = ((c - cx) * water::gx + (r - cy) * water::gy) / g;
+    Color k = fabsf(tilt()) < 1 ? Color(76, 217, 100) : Color(255, 194, 74);
+    return d >= 0.5f ? scale(k, 0.3f) : d >= -0.5f ? k : water::EMPTY;  // half-open: one row when the middle is between two
+  }
   float bx = cx - std::clamp(water::gx * DOTS_PER_G, -cx, cx), by = cy - std::clamp(water::gy * DOTS_PER_G, -cy, cy);
   if ((c - bx) * (c - bx) + (r - by) * (r - by) < 1.5f) return deg() < 1 ? Color(76, 217, 100) : Color(255, 230, 120);
   float d = sqrtf((c - cx) * (c - cx) + (r - cy) * (r - cy));
@@ -1240,25 +1341,6 @@ inline Color color(int c, int r) {
   return y < ROWS / 2 ? Color(0, 200, 60) : y < ROWS * 3 / 4 ? Color(220, 180, 0) : Color(220, 40, 0);
 }
 }  // namespace sound_meter
-
-// Paint: the finger draws. The bottom row is the palette (the grey one rubs out); a shake clears.
-namespace paint {
-inline const Color INKS[8] = {Color(60, 64, 76),  Color(255, 255, 255), Color(255, 69, 58),  Color(255, 136, 0),
-                              Color(255, 214, 10), Color(76, 217, 100),  Color(79, 163, 255), Color(190, 80, 255)};
-inline uint8_t px[ROWS][COLS];
-inline int ink = 1;
-inline void step(float) {
-  if (shake) memset(px, 0, sizeof px);
-  if (!touching()) return;
-  int x = cell_x(water::touch_x), y = cell_y(water::touch_y);
-  if (y == ROWS - 1) ink = x * 8 / COLS;
-  else px[y][x] = ink;
-}
-inline Color color(int c, int r) {
-  if (r == ROWS - 1) { int i = c * 8 / COLS; return scale(INKS[i], i == ink ? 1 : 0.4f); }
-  return px[r][c] ? INKS[px[r][c]] : water::EMPTY;
-}
-}  // namespace paint
 
 // Clawd's dots are squares with rounded corners (tuning knob: the corner radius as a share of the dot's).
 constexpr float CLAWD_CORNER = 0.35f;
@@ -1343,10 +1425,10 @@ inline void draw(MatrixGrid &g) {
 
 // Metronome: an arm swinging from the bottom edge, at an end on every beat, when the screen flashes (white on
 // the first of four). Tap starts / stops, a drag up / down sets the tempo; the weight sits higher the slower.
-// ponytail: silent. The speaker only plays files through the announcement pipeline (too slow for a click); add
-// a short click file, or write to speaker_out directly, if it should tick.
+// It ticks on every beat, higher on the first of four.
 namespace metronome {
 constexpr int MIN_BPM = 40, MAX_BPM = 208, PX_PER_BPM = 2, DEAD_PX = 8;  // tuning knobs
+constexpr int TICK_HZ = 1800, ACCENT_HZ = 2700, TICK_MS = 25;            // tuning knobs: the tick's pitch, length
 constexpr float SWING = 0.6f, FLASH = 0.12f;                             // rad either side; seconds
 inline int bpm = 100, from = 100;
 inline bool running = false, moved = false;
@@ -1358,8 +1440,12 @@ inline void drag(int dy_up) {
   bpm = std::clamp(from + (dy_up - (dy_up > 0 ? DEAD_PX : -DEAD_PX)) / PX_PER_BPM, MIN_BPM, MAX_BPM);
 }
 inline void step(float dt) {
-  if (tap && !moved) { running = !running; beats = 0; }
-  if (running) beats += dt * bpm / 60;
+  if (tap && !moved) { running = !running; beats = 0; if (running) beep(ACCENT_HZ, TICK_MS); }
+  if (running) {
+    int was = (int) beats;
+    beats += dt * bpm / 60;
+    if ((int) beats != was) beep((int) beats % 4 ? TICK_HZ : ACCENT_HZ, TICK_MS);
+  }
   caption = std::to_string(bpm) + " bpm";
 }
 inline Color color(int c, int r) {
@@ -1477,14 +1563,15 @@ inline Color color(int c, int r) {
 }  // namespace bricks
 
 // Repeat: four pads light up in a sequence; tap them back in the same order and it grows by one. A wrong pad
-// (all red, the score in the caption) starts over.
-// ponytail: silent, as the metronome is.
+// (all red, the score in the caption) starts over. Each pad has its note, as it lights and as it is tapped; a wrong
+// one buzzes low.
 namespace repeat {
 constexpr float SHOW = 0.45f, GAP = 0.15f;  // tuning knobs: seconds a pad is lit, and dark before the next
+constexpr int NOTES[4] = {330, 440, 554, 659}, WRONG_HZ = 110;  // tuning knobs: Hz, the pads' notes (E, A, C#, E)
 inline const Color PADS[4] = {Color(190, 80, 255), Color(100, 210, 255), Color(255, 136, 0), Color(255, 90, 150)};
 enum { SHOWING, PLAYING, WRONG };
 inline uint8_t seq[64];
-inline int len = 0, at = 0, lit = -1, press = -1, phase = SHOWING;
+inline int len = 0, at = 0, lit = -1, press = -1, phase = SHOWING, sung = -1;  // sung: the last shown step played
 inline float t = 0, glow = 0;
 inline int pad(int c, int r) {  // columns 0-8, 11-19; rows 0-6, 9-15
   if (c == 9 || c == 10 || r == 7 || r == 8) return -1;
@@ -1492,7 +1579,7 @@ inline int pad(int c, int r) {  // columns 0-8, 11-19; rows 0-6, 9-15
 }
 inline void grow() {
   if (len < (int) sizeof seq) seq[len++] = rand() % 4;
-  at = 0, phase = SHOWING, t = -0.6f;
+  at = 0, phase = SHOWING, t = -0.6f, sung = -1;
 }
 inline void reset() { len = 0; grow(); }
 inline void step(float dt) {
@@ -1503,11 +1590,15 @@ inline void step(float dt) {
   if (phase == SHOWING) {
     int i = t < 0 ? -1 : (int) (t / (SHOW + GAP));
     if (i >= len) phase = PLAYING;
-    else if (i >= 0 && fmodf(t, SHOW + GAP) < SHOW) lit = seq[i];
+    else if (i >= 0 && fmodf(t, SHOW + GAP) < SHOW) {
+      lit = seq[i];
+      if (sung != i) beep(NOTES[lit], (int) (SHOW * 1000)), sung = i;
+    }
   } else if (phase == PLAYING) {
     int p = tap && touching() ? pad(cell_x(water::touch_x), cell_y(water::touch_y)) : -1;
     if (p < 0) return;
     press = p, glow = 0.25f;
+    beep(p == seq[at] ? NOTES[p] : WRONG_HZ, p == seq[at] ? 250 : 600);
     if (p != seq[at]) phase = WRONG, t = 0;
     else if (++at == len) grow();
   } else {
@@ -1531,6 +1622,8 @@ constexpr float MOVE = 0.14f;          // tuning knob: seconds per dot while it 
 struct Piece { uint8_t n; uint16_t m; };  // m: n rows of n bits, top row first
 inline const Piece PIECES[7] = {{4, 0x0F00},      {2, 0xF},         {3, 0b010111000}, {3, 0b011110000},
                                 {3, 0b110011000}, {3, 0b100111000}, {3, 0b001111000}};
+inline const Color INKS[8] = {Color(0, 0, 0),     Color(255, 255, 255), Color(255, 69, 58),  Color(255, 136, 0),
+                              Color(255, 214, 10), Color(76, 217, 100),  Color(79, 163, 255), Color(190, 80, 255)};  // piece + 1
 inline uint8_t field[H][W];  // 0 empty, else the piece + 1 that left it
 inline int p = 0, r = 0, x = 3, y = 0, lines = 0, view = 90;
 inline float acc = 0, move_acc = MOVE, over = 0;
@@ -1593,7 +1686,7 @@ inline Color color(int c, int rr) {
   int v = field[row][col];
   if (over > 0) return v ? scale(Color::WHITE, fmodf(over, 0.4f) < 0.2f ? 0.9f : 0.3f) : water::EMPTY;
   if (cell(p, r, col - x, row - y)) v = p + 1;
-  return v ? paint::INKS[v] : water::EMPTY;
+  return v ? INKS[v] : water::EMPTY;
 }
 }  // namespace blocks
 
@@ -1604,21 +1697,18 @@ inline void set_data(const std::string &key, std::string v) {
   char *end;
   float n = strtof(v.c_str(), &end);
   if (end == v.c_str()) n = NAN;
-  if (key == "media") media::title = v;
-  else if (key == "media_state") media::playing = v == "playing";
-  else if (key == "dial") { if (!std::isnan(n)) dial::level = std::clamp(n / 100, 0.0f, 1.0f); }
+  if (key == "dial") { if (!std::isnan(n)) dial::level = std::clamp(n / 100, 0.0f, 1.0f); }
   else if (key == "claude") buddy::state = v;
 }
 // The apps that turn with the face: drawn by draw(), not coloured dot by dot.
 inline bool upright() {
-  return active == POMODORO || active == TIMER || active == MEDIA || active == DIAL || active == BUDDY ||
+  return active == POMODORO || active == TIMER || active == DIAL || active == BUDDY ||
          active == STOPWATCH;
 }
 inline void draw(MatrixGrid &g) {
   switch (active) {
     case POMODORO: pomodoro::draw(g); break;
     case TIMER: timer::draw(g); break;
-    case MEDIA: media::draw(g); break;
     case DIAL: dial::draw(g); break;
     case BUDDY: buddy::draw(g); break;
     case STOPWATCH: stopwatch::draw(g); break;
@@ -1630,6 +1720,7 @@ inline bool keep_open() {
          (active == BUDDY && buddy::state != "idle") || (active == STOPWATCH && stopwatch::running) ||
          (active == METRONOME && metronome::running);
 }
+inline bool sounds() { return (active == METRONOME && metronome::running) || active == REPEAT; }
 // A finger came down / moved up by dy_up px since (as the face is turned): the flashlight's and the dial's drag.
 inline void touch_start() {
   flashlight::drag_from = flashlight::level; dial::from = dial::level;
@@ -1645,8 +1736,18 @@ inline void drag(int dy_up) {
 
 // Switches to toy i (wraps around the shown ones). Water and sand start fresh, the marble restarts its maze; dice
 // and life keep what they had.
+// The last toys opened, newest first: the gallery's section at the top (draw_gallery). Not kept over a restart.
+constexpr int N_RECENT = 3;
+inline int recent[N_RECENT], n_recent = 0;
+inline void note_recent(int i) {
+  int at = std::find(recent, recent + n_recent, i) - recent;  // where it was, or one past the end
+  if (at == n_recent && n_recent < N_RECENT) n_recent++;
+  for (int k = std::min(at, N_RECENT - 1); k > 0; k--) recent[k] = recent[k - 1];
+  recent[0] = i;
+}
 inline void open(int i) {
   active = (i % N_SHOWN + N_SHOWN) % N_SHOWN;
+  note_recent(active);
   if (active == WATER) water::reset();
   if (active == SAND) sand::reset();
   if (active == MARBLE) marble::reset();
@@ -1664,8 +1765,31 @@ inline void open(int i) {
 // the finger's travel, clamped to max_scroll; it stops where the finger lifts), clipped below the handle row.
 // Each icon is a 3x3 animation, icon(i, x, y, t): the dot's colour at second t, EMPTY for none. Patterns are 3 rows
 // of 3 bits, top row first.
-inline int scroll = 0, scroll_from = 0, drag_y0 = 0;  // px; scroll_from and drag_y0: where the drag started
+// With toys in `recent`, the list starts with them: a rounded dark container (the handles' colour) over the list's
+// first REC_BOX rows, their icons in the tiles' columns, and the tiles start REC_ROWS rows lower. A tap opens one;
+// dragging the container left or right moves it with the finger (rec_dx, fading), and a swipe clears the list.
+// While the list moves and NAMES_SHOW_MS after (names_ms: millis() of the last move), each tile's name shows
+// under its icon, fading in over NAMES_IN_MS (names_from: when they came up) and out over NAMES_OUT_MS.
+// Inertia: a drag keeps its speed (scroll_v, px/s, smoothed over the touch updates) when the finger lifts, and
+// step() lets the list coast on, slowing down (COAST_TAU), until it is slow or at an end.
+inline int scroll = 0, scroll_from = 0, drag_y0 = 0, drag_x0 = 0;  // px; scroll_from, drag_x0/y0: where the drag started
 inline bool dragging = false, handle_held = false;    // a finger is down; it started on the handle row
+constexpr int REC_BOX = 5, REC_ROWS = REC_BOX + 1;     // in dot rows: the container, and it with the gap under it
+constexpr uint32_t NAMES_SHOW_MS = 700, NAMES_IN_MS = 250, NAMES_OUT_MS = 350;  // tuning knobs: the names stay / fade
+constexpr float COAST_TAU = 0.2f, COAST_MAX = 1500;    // tuning knobs: s for the coast to lose 63 % of its speed; px/s cap
+inline float scroll_v = 0;                             // px/s the list moves at (dragged, or coasting)
+inline uint32_t drag_ms = 0, names_from = 0;           // millis() of the last drag update
+inline bool rec_held = false;                          // the finger came down on the recent toys
+inline int rec_dx = 0;                                 // px: how far it has dragged them sideways
+inline uint32_t names_ms = 0;
+inline void names_touch(uint32_t ms) {  // the list moved: the names show, from now if they weren't
+  if (!names_ms || ms - names_ms >= NAMES_SHOW_MS) names_from = ms;
+  names_ms = ms;
+}
+inline float names_alpha(uint32_t ms) {  // 0 hidden .. 1 shown
+  if (!names_ms || ms - names_ms >= NAMES_SHOW_MS) return 0;
+  return std::min({1.0f, (ms - names_from) / (float) NAMES_IN_MS, (names_ms + NAMES_SHOW_MS - ms) / (float) NAMES_OUT_MS});
+}
 constexpr int TILE_ROWS = (N_SHOWN + 2) / 3, FACE_TILE = 100;  // tile_at: FACE_TILE + j is the j-th face
 constexpr int FACE_W = 8, FACE_X[2] = {1, 11};                    // in dots: tiles 8 wide, a 2-dot gap between
 constexpr float FACE_ROW0 = 1, FACE_PITCH = 6, FACE_H = FACE_W / 2.0f;  // in dot rows
@@ -1687,9 +1811,32 @@ inline void set_claude(bool claude) {
     if (claude ? !has_twin : !twin) shown[n_shown++] = j;
   }
 }
+inline int list_row0() { return !faces_only && n_recent ? REC_ROWS : 0; }  // the dot row the tiles start on
+inline void clear_recent() { n_recent = 0; scroll = 0; scroll_v = 0; }
+inline int max_scroll(int rot);
+// The finger dragged the list to scroll position to (clamped) at millis() ms.
+inline void drag_scroll(int rot, int to, uint32_t ms) {
+  to = std::clamp(to, 0, max_scroll(rot));
+  if (ms > drag_ms && ms - drag_ms < 200)
+    scroll_v = std::clamp(0.5f * scroll_v + 0.5f * (to - scroll) * 1000.0f / (ms - drag_ms), -COAST_MAX, COAST_MAX);
+  drag_ms = ms;
+  scroll = to;
+}
+// The finger is up: the list coasts on for dt s.
+inline void coast(int rot, float dt) {
+  static float carry = 0;  // the part of a px not moved yet
+  if (!scroll_v) { carry = 0; return; }
+  float move = scroll_v * dt + carry;
+  int to = std::clamp(scroll + (int) move, 0, max_scroll(rot));
+  carry = move - (int) move;
+  scroll_v *= expf(-dt / COAST_TAU);
+  if (fabsf(scroll_v) < 30 || to == 0 || to == max_scroll(rot)) scroll_v = 0;
+  scroll = to;
+  names_touch(now);
+}
 inline int max_scroll(int rot) {
   int rows = (n_shown + 1) / 2;
-  float end = faces_only ? FACE_ROW0 + (rows - 1) * FACE_PITCH + FACE_H : 5 * TILE_ROWS - 1;  // the last row's bottom
+  float end = faces_only ? FACE_ROW0 + (rows - 1) * FACE_PITCH + FACE_H : list_row0() + 5 * TILE_ROWS + 1;  // the last row's bottom (its names under the icons too)
   int bottom = ui::grid_oy(rot) + (int) ((end + 0.5f) * ui::cell(rot));
   return std::max(0, bottom - ui::view_h(rot));
 }
@@ -1751,17 +1898,6 @@ inline Color icon(int i, int x, int y, float t) {
       if (y == 1) return x == 1 ? scale(orange, k < 3 && fmodf(t, 0.45f) < 0.25f ? 1 : 0.25f) : off;  // the falling grain
       return scale(orange, (y == 0 ? ORDER[x] >= k : ORDER[x] < k) ? 1 : 0.25f);
     }
-    case REMOTE: {  // the six buttons in their colours, pressed in turn
-      if (y == 1) return off;
-      static const int PRESS[6] = {0, 4, 2, 3, 1, 5};
-      int b = (y / 2) * 3 + x;
-      return scale(remote::COLORS[b], b == PRESS[(int) (t / 0.5f) % 6] && fmodf(t, 0.5f) < 0.3f ? 1 : 0.4f);
-    }
-    case MEDIA: {  // play, then the bars dance as in the app
-      if (fmodf(t, 5) < 1.2f) return x == 0 || (x == 1 && y == 1) ? green : off;
-      int h = 1 + (int) (2.9f * (0.5f + 0.5f * sinf(t * (4 + x * 1.5f) + x * 1.7f))), r = 2 - y;
-      return r >= h ? off : r == 0 ? Color(0, 200, 60) : r == 1 ? Color(220, 180, 0) : Color(220, 40, 0);
-    }
     case DIAL: {  // the level dragged up and down, row by row
       const Color amber(255, 194, 74);
       float k = std::clamp(1.5f + 1.9f * sinf(t * 1.8f) - (2 - y), 0.0f, 1.0f);
@@ -1788,10 +1924,6 @@ inline Color icon(int i, int x, int y, float t) {
     case SOUND: {  // the level's history scrolling by, newest on the right, each bar's top the brightest
       int k = (int) (t / 0.35f) + x, h = 1 + (k + 2 * (k / 3)) % 3;
       return 2 - y < h ? scale(Color(255, 90, 150), y == 3 - h ? 1 : 0.55f) : off;
-    }
-    case PAINT: {  // the finger (white) paints its way down through the inks, then a shake clears it
-      int k = (int) (t / 0.22f) % 12, at = y * 3 + (y == 1 ? 2 - x : x);
-      return at == k ? Color::WHITE : at < k ? paint::INKS[2 + at * 2 / 3] : off;
     }
     case BUDDY: {  // Clawd types on his white laptop, then hops
       static const uint8_t BODY[3] = {0b111, 0b101, 0b101}, DUCK[3] = {0b000, 0b111, 0b101};
@@ -1841,7 +1973,8 @@ inline Color icon(int i, int x, int y, float t) {
 }
 inline int tile_x(int i) { return 1 + 7 * (i % 3); }
 inline int tile_y(int i) { return 1 + 5 * (i / 3); }
-inline void draw_gallery(Recorder &rec, int rot, float t, uint32_t frame_ms, bool claude) {
+inline void draw_gallery(Recorder &rec, int rot, float t, uint32_t frame_ms, bool claude,
+                         esphome::font::Font *font = nullptr) {
   static ui::View v(rec);
   v.set_rotation(rot);
   static bool listed = false;
@@ -1851,10 +1984,36 @@ inline void draw_gallery(Recorder &rec, int rot, float t, uint32_t frame_ms, boo
   auto dot = [&](int ux, int uy, int r, Color c) {
     if ((c.r | c.g | c.b) && uy - r >= clip && uy + r < h) v.circle(ux, uy, r, c);
   };
-  for (int i = 0; i < N_SHOWN && !faces_only; i++)
+  const int row0 = list_row0();
+  if (row0) {
+    // The recent toys' container: columns 0-19, rows 0 to REC_BOX - 1, corners a dot cell round (square where the
+    // list's top or the screen's bottom cuts them), moved by rec_dx and fading as it goes.
+    const float k = std::max(0.0f, 1 - abs(rec_dx) / (ui::view_w(rot) / 2.0f));
+    const Color box = scale(Color(0x12, 0x14, 0x1a), k);
+    const int x0 = ox + rec_dx, x1 = x0 + 20 * cell - 1, y0 = oy, y1 = oy + REC_BOX * cell - 1, rad = cell;
+    auto band = [&](int xa, int xb, int ya, int yb) {
+      ya = std::max(ya, clip), yb = std::min(yb, h - 1);
+      if (ya <= yb) v.rect(xa, ya, xb - xa + 1, yb - ya + 1, box);
+    };
+    band(x0 + rad, x1 - rad, y0, y0 + rad - 1);
+    band(x0, x1, y0 + rad, y1 - rad);
+    band(x0 + rad, x1 - rad, y1 - rad + 1, y1);
+    for (int cy : {y0 + rad, y1 - rad})
+      for (int cx : {x0 + rad, x1 - rad}) dot(cx, cy, rad, box);
+    for (int j = 0; j < n_recent; j++)
+      for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++)
+          dot(x0 + (tile_x(j) + x) * cell + cell / 2, oy + (1 + y) * cell + cell / 2, R, scale(icon(recent[j], x, y, t), k));
+  }
+  const float na = font ? names_alpha(now) : 0;
+  for (int i = 0; i < N_SHOWN && !faces_only; i++) {
     for (int y = 0; y < 3; y++)
       for (int x = 0; x < 3; x++)
-        dot(ox + (tile_x(i) + x) * cell + cell / 2, oy + (tile_y(i) + y) * cell + cell / 2, R, icon(i, x, y, t));
+        dot(ox + (tile_x(i) + x) * cell + cell / 2, oy + (row0 + tile_y(i) + y) * cell + cell / 2, R, icon(i, x, y, t));
+    int ny = oy + (row0 + tile_y(i) + 4) * cell;  // the middle of the two rows under the icon
+    if (na > 0 && ny - 12 >= clip && ny + 12 < h)
+      v.print(ox + (tile_x(i) + 1) * cell + cell / 2, ny, font, scale(Color(0xa0, 0xa8, 0xb8), na), esphome::display::TextAlign::CENTER, NAMES[i]);
+  }
   // Scroll bar: a grey pill, BAR_R*2 px wide with round ends, along the right edge, clear of the round corners, as
   // long as the screen's share of the content.
   if (max_scroll(rot) > 0) {
@@ -1883,16 +2042,27 @@ inline int tile_at(int rot, int ux, int uy) {
   int cell = ui::cell(rot), col = (ux - ui::grid_ox(rot)) / cell, k = col / 7;
   float row = (uy + scroll - ui::grid_oy(rot)) / (float) cell;
   if (col < 0 || col >= 21 || row < 0) return -1;
-  if (!faces_only) { int i = (int) (row / 5) * 3 + k; return i < N_SHOWN ? i : -1; }
+  if (!faces_only) {
+    if (list_row0() && row < REC_BOX) return k < n_recent ? recent[k] : -1;
+    if ((row -= list_row0()) < 0) return -1;
+    int i = (int) (row / 5) * 3 + k;
+    return i < N_SHOWN ? i : -1;
+  }
   float fr = (row - FACE_ROW0) / FACE_PITCH;
   int fy = (int) floorf(fr);
   if (fr < 0 || fr - fy > FACE_H / FACE_PITCH + 0.15f) return -1;  // the gap under a thumbnail (a bit of it counts)
   int j = fy * 2 + (col >= 10);
   return j < n_shown ? FACE_TILE + shown[j] : -1;
 }
+// Whether upright y is on the recent toys' container, with the scroll.
+inline bool on_recent(int rot, int uy) {
+  int y = uy + scroll - ui::grid_oy(rot);
+  return list_row0() && y >= 0 && y < REC_BOX * ui::cell(rot);
+}
 inline void step(float dt) {
   float real = dt;           // the countdowns keep real time, also over a stall or a voice request in between
   dt = std::min(dt, 0.1f);  // a stall (or the first frame after a while) doesn't fast-forward
+  if (active < 0 && !dragging) coast(rot, dt);
   caption.clear();
   switch (active) {
     case WATER: water::step(dt); break;
@@ -1903,14 +2073,11 @@ inline void step(float dt) {
     case FLASHLIGHT: flashlight::step(dt); break;
     case POMODORO: pomodoro::step(real); break;
     case TIMER: timer::step(real); break;
-    case REMOTE: remote::step(dt); break;
-    case MEDIA: media::step(dt); break;
     case DIAL: dial::step(dt); break;
     case SNAKE: snake::step(dt); break;
     case EIGHTBALL: eightball::step(dt); break;
     case LEVEL: level::step(dt); break;
     case SOUND: sound_meter::step(dt); break;
-    case PAINT: paint::step(dt); break;
     case BUDDY: buddy::step(dt); break;
     case STOPWATCH: stopwatch::step(real); break;
     case METRONOME: metronome::step(real); break;
@@ -1934,12 +2101,10 @@ inline Color color(int px, int py) {
     case DICE: return dice::color(x, y);
     case LIFE: return life::color(x, y);
     case FLASHLIGHT: return flashlight::color(x, y);
-    case REMOTE: return remote::color(x, y);
     case SNAKE: return snake::color(x, y);
     case EIGHTBALL: return eightball::color(x, y);
     case LEVEL: return level::color(x, y);
     case SOUND: return sound_meter::color(x, y);
-    case PAINT: return paint::color(x, y);
     case METRONOME: return metronome::color(x, y);
     case FIRE: return fire::color(x, y);
     case BRICKS: return bricks::color(x, y);
@@ -1949,6 +2114,56 @@ inline Color color(int px, int py) {
   }
 }
 }  // namespace toys
+
+// The Extra LEDs' own patterns, for faces and apps that say more than the screen near the LEDs does. p runs along
+// the top from 0 (left) to 1 (right), as strip::X; k scales them (brightness, 0 = dark).
+namespace strip {
+using esphome::Color;
+inline void put(int i, Color c, float a) { target[i] = Color(c.r * a, c.g * a, c.b * a); }
+// A light at p, its neighbours fainter.
+inline void spot(float p, Color c, float k) { for (int i = 0; i < N; i++) put(i, c, std::max(0.0f, 1 - fabsf(X[i] - p) / REACH) * k); }
+// Filled from the left to f (0..1), each LED its own colour, left to right.
+inline void bar(float f, const Color (&c)[N], float k) { for (int j = 0; j < N; j++) put(N - 1 - j, c[j], std::clamp(f * N - j, 0.0f, 1.0f) * k); }
+// The face's pattern, or false to follow the screen. c: the LED's colour for it, t: seconds.
+inline bool face(const std::string &name, Color c, float t, float k) {
+  auto is = [&](const char *a) { return name == a || name == std::string("claude_") + a; };
+  if (is("thinking") || name == "confused" || name == "kitt") {  // a light sweeping side to side
+    spot(0.5f + 0.5f * sinf(t * (name == "kitt" ? 5.0f : 3.5f)), name == "kitt" ? Color(255, 0, 0) : c, k);
+  } else if (is("listening")) {  // a wave running right to left
+    for (int i = 0; i < N; i++) put(i, c, (0.55f + 0.45f * sinf(t * 5 - i * 1.3f)) * k);
+  } else if (name == "music" || name == "dizzy" || name == "color" || name == "rainbow") {  // a rainbow along the top
+    for (int i = 0; i < N; i++) put(i, toys::hsv(t * 0.3f + X[i], 1), k);
+  } else if (name == "timer_done" || name == "error" || is("angry")) {  // the ends flashing in turn
+    bool left = fmodf(t, 0.5f) < 0.25f;
+    for (int i = 0; i < N; i++) put(i, c, (i == 1 ? 0.2f : (i == 2) == left) * k);
+  } else {
+    return false;
+  }
+  return true;
+}
+// The app's pattern, or false to follow the screen.
+inline bool app(int toy, float k) {
+  using namespace toys;
+  static const Color GYR[N] = {Color(0, 200, 60), Color(220, 180, 0), Color(220, 40, 0)};
+  if (toy == FLASHLIGHT) {  // overdrive: all three in the beam's colour once a drag goes past full
+    for (int i = 0; i < N; i++) put(i, flashlight::COLORS[flashlight::hue], flashlight::boost());
+  } else if (toy == TIMER || toy == POMODORO) {  // the time left, draining from the right like the bar on screen
+    const Countdown &cd = toy == TIMER ? timer::c : pomodoro::c;
+    Color col = toy == TIMER ? Color(255, 136, 0) : Color(255, 69, 58);  // as on screen
+    bar(cd.left / cd.total, {col, col, col}, (cd.running ? 1 : 0.45f) * k);
+  } else if (toy == SOUND) {  // the mic level: green, yellow, red from the left
+    bar(sound, GYR, k);
+  } else if (toy == METRONOME) {  // follows the arm, flashing on the beat (white on the first of four)
+    float since = (metronome::beats - floorf(metronome::beats)) * 60 / metronome::bpm;
+    float a = metronome::SWING * cosf((float) M_PI * metronome::beats), p = 0.5f + 0.5f * sinf(a) / sinf(metronome::SWING);
+    bool flash = metronome::running && since < metronome::FLASH;
+    spot(p, flash && (int) metronome::beats % 4 == 0 ? Color::WHITE : Color(255, 194, 74), (flash ? 1 : 0.35f) * k);
+  } else {
+    return false;
+  }
+  return true;
+}
+}  // namespace strip
 
 // Smooth face (the "Smooth Face" switch): the face drawn as shapes instead of dots. Each face is a pose (eye size,
 // lids, mouth, colour, a few motion flags); the drawn face eases toward the current pose every frame, so changing

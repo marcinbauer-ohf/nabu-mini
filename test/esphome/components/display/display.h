@@ -4,6 +4,7 @@ namespace esphome {
 struct Color { uint8_t r = 0, g = 0, b = 0, w = 0;
   constexpr Color() {}
   constexpr Color(uint8_t r, uint8_t g, uint8_t b) : r(r), g(g), b(b) {}
+  constexpr Color(uint8_t r, uint8_t g, uint8_t b, uint8_t w) : r(r), g(g), b(b), w(w) {}
   bool operator==(const Color &o) const { return r == o.r && g == o.g && b == o.b; }
   static const Color BLACK, WHITE; };
 inline const Color Color::BLACK(0, 0, 0), Color::WHITE(255, 255, 255);
