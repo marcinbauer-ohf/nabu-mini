@@ -46,7 +46,7 @@ A small Home Assistant voice satellite on the **Waveshare ESP32-S3-Touch-AMOLED-
 | Item | Notes |
 |---|---|
 | [Home Assistant](https://www.home-assistant.io/) | Required for voice; the device connects via the ESPHome API |
-| [ESPHome](https://esphome.io/) 2026.4.0 or newer | For compiling and flashing the firmware |
+| [ESPHome](https://esphome.io/) 2026.12.0 or newer | For compiling and flashing the firmware |
 
 ---
 
@@ -233,6 +233,7 @@ A countdown only counts and rings while its app is open (it catches up if voice 
 - **I2C (400 kHz):** 0x15 touch, 0x18 ES8311, 0x20 TCA9554, 0x34 AXP2101 PMU, 0x51 PCF85063 RTC, 0x6B QMI8658 IMU.
 - **Audio:** one ES8311 handles both the speaker and the mic, at 16 kHz. Leave `use_microphone` unset: in ESPHome it switches the codec to a PDM mic, but this board's mic is analog.
 - **Shared I2S bus:** the mic and speaker can't run at the same time. Wake word pauses while an announcement plays (`on_announcement` / `on_idle`), otherwise the speaker can't start. ESPHome frees the voice assistant's mic only on a VAD-end event, which HA Cloud STT never sends, so the firmware owns that mic source (`va_mic`, made in `on_boot`) and stops it in `on_stt_end`. Without it the reply never plays: "Parent bus is busy" and the face stays on talking.
+- **Wake word check (HA's next-generation voice):** with *Next-generation voice* on in HA's Labs, HA gets the 1.5 s before each "Okay Nabu" (`wake_word_audio`) and checks it again with a bigger model, so you can say the command right after it, without a pause. A wake word HA turns down (a TV, a false wake), or doesn't answer within 2 s, ends quietly: the face stays idle and the wake word listens again (`on_wake_word_rejected`, `wake-word-verification-timeout` in `on_error`). When the voice goes back to HA from the Fake HA app, the firmware asks for wake word audio as HA last did (log tag `voice`). Without the Labs feature nothing changes.
 - **Brightness:** set on the panel itself (register 0x51), not by scaling colours, so the boot fade and the Brightness slider work without losing hue. **Dim Brightness** is where it dims to when idle and the sleep clock's brightness (and still read by the voice-pe-casita-face dim blueprints).
 - **Sleep:** on battery, after **Sleep After** minutes (0 = never) on the idle face, it dims at half that, yawns 8 s before, then fades to black and the panel sleeps (see Battery). On USB it never sleeps, as with Sleep After 0: it dims after 60 s and stays on (Sleep Now still puts it to sleep). A running timer keeps it awake. Picking it up, a tap (which then only wakes), a button or any display service brings it back; the wake word too, if it was put to sleep on USB (on battery the wake word stops while asleep, see Battery).
 - **Smooth Face hang (fixed 2026-11-04):** the smooth renderer's row loops are clamped to the screen. Before, turning it on hung the main loop for minutes (the API dropped, nothing logged); the same code ran fine on a Mac. Likely a value out of range turning a loop bound huge; the exact value never showed up. A smooth frame over 30 ms logs a warning.

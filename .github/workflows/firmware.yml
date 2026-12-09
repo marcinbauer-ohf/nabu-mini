@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           #### Versions to bump ####
-          pipx install esphome==2026.11.1
+          pipx install esphome==2026.12.0b2  # 2026.12.0 once out (wake_word_audio)
           pipx run --spec ewt-gen==1.6.1 ewt-gen nabu-amoled.web.yaml \
             --output _site \
             --title "Nabu Mini" \

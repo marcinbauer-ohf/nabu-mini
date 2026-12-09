@@ -8,7 +8,7 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
-  min_version: 2026.4.0
+  min_version: 2026.12.0  # voice_assistant wake_word_audio
   includes:
     - <esp_pm.h>
     - <esp_wifi.h>
@@ -346,17 +346,23 @@ interval:
             voice_ms = millis();
             api::APIConnection *app = nullptr, *ha = nullptr;
             for (auto &c : api::global_api_server->active_clients()) {
-              if (!c->is_connection_setup()) continue;
+              if (!c->is_authenticated()) continue;
               if (strncmp(c->get_name(), "Fake HA", 7) == 0) app = c.get();
               else if (strncmp(c->get_name(), "Home Assistant", 14) == 0) ha = c.get();
             }
             auto *cur = id(va).get_api_connection();
             auto *want = app && id(prefer_phone).state ? app : ha ? ha : app;
+            // HA asks for wake word audio (wake_word_audio) only in its own subscribe, so keep what it asked the last
+            // time it had the voice and ask the same for it when it gets the voice back from the app.
+            // ponytail: unknown (off) until HA has held the voice once since boot; HA reconnecting resets it.
+            static bool ha_wake_word_audio = false;
+            if (ha && cur == ha) ha_wake_word_audio = id(va).is_wake_word_audio_active();
             // In two passes a second apart: releasing stops the wake word (on_client_disconnected), and a start in
             // the same tick lands while it is still stopping and is ignored, leaving it off.
             if (want && want != cur) {
               ESP_LOGI("voice", "%s %s", cur ? "voice released by" : "voice to", cur ? cur->get_name() : want->get_name());
-              id(va).client_subscription(cur ? cur : want, cur == nullptr);
+              uint32_t flags = !cur && want == ha && ha_wake_word_audio ? api::enums::VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO : 0;
+              id(va).client_subscription(cur ? cur : want, cur == nullptr, flags);
             }
           }
           // Wake word: on USB always, on battery only while awake (a face showing). Asleep it's stopped, also when
@@ -1268,6 +1274,9 @@ voice_assistant:
   microphone: mic
   media_player: speaker_media_player
   micro_wake_word: mww
+  # HA's next-generation voice (Labs, the Voice Support app) gets the 1.5 s before each wake word and checks it
+  # again with a bigger model; it has 2 s to accept or reject it. Only active while HA asks for it.
+  wake_word_audio: {}
   noise_suppression_level: 2
   auto_gain: 31dBFS
   volume_multiplier: 2.0
@@ -1304,6 +1313,14 @@ voice_assistant:
         ESP_LOGD("intent", "heard '%s' -> %s", x.c_str(), icon ? icon : "-");
   on_tts_start:
     - lambda: id(voice_assistant_phase) = 5;
+  # HA's check said no (a TV, a false wake). micro_wake_word stops after each detection and no on_end comes
+  # for a run HA turned down, so listen again here. The face never left idle.
+  on_wake_word_rejected:
+    - if:
+        condition:
+          not: {switch.is_on: mic_mute}
+        then:
+          - micro_wake_word.start:
   on_error:
     - lambda: id(intent_face).clear();
     # Heard nothing it could understand: a confused face (phase 12) instead of no feedback at all.
@@ -1315,10 +1332,20 @@ voice_assistant:
           - delay: 1s
     - if:
         condition:
-          lambda: return code != "duplicate_wake_up_detected" && code != "stt-no-text-recognized";
+          lambda: |-
+            return code != "duplicate_wake_up_detected" && code != "stt-no-text-recognized" &&
+                   code != "wake-word-verification-timeout";
         then:
           - lambda: id(voice_assistant_phase) = 11;
           - delay: 1s
+    # HA never said whether the wake word was real (wake_word_audio): no error face, just listen again.
+    - if:
+        condition:
+          and:
+            - lambda: return code == "wake-word-verification-timeout";
+            - not: {switch.is_on: mic_mute}
+        then:
+          - micro_wake_word.start:
   # Timers: the idle face shows the shortest one counting down (see the display lambda); a finished one rings.
   on_timer_started:
     - lambda: |-
@@ -1960,7 +1987,7 @@ script:
                         # device leaves for the hotspot, while the device drops HA's socket as soon as its IP changes.
                         ha: !lambda |-
                           for (auto &c : api::global_api_server->active_clients())
-                            if (c->is_connection_setup() && strncmp(c->get_name(), "Home Assistant", 14) == 0)
+                            if (c->is_authenticated() && strncmp(c->get_name(), "Home Assistant", 14) == 0)
                               return std::string("1");
                           return std::string("0");
             - lambda: |-
